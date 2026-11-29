@@ -1,0 +1,16 @@
+{
+  "name": "INMP441 I2S MEMS Mic (Analog Proxy)",
+  "author": "SkyPulse AESS",
+  "pins": [
+    "SCK", "WS", "L/R",
+    "GND", "VDD", "SD"
+  ],
+  "display": {
+    "width": 96,
+    "height": 96
+  },
+  "controls": [
+    { "id": "splDb", "label": "Acoustic Level (dB SPL)", "type": "range", "min": 30, "max": 120, "step": 0.5 },
+    { "id": "windRumbleDb", "label": "Wind Rumble Add (dB)", "type": "range", "min": 0, "max": 35, "step": 1 }
+  ]
+}

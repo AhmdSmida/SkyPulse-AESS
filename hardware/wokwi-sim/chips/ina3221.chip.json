@@ -1,0 +1,20 @@
+{
+  "name": "INA3221 3-Ch Power Monitor",
+  "author": "SkyPulse AESS",
+  "pins": [
+    "VPU", "VS", "GND", "SCL", "SDA", "PV", "CRI", "WAR", "TC", "A0",
+    "", "", "IN3-", "IN3+", "IN2-", "IN2+", "IN1-", "IN1+", "", ""
+  ],
+  "display": {
+    "width": 128,
+    "height": 144
+  },
+  "controls": [
+    { "id": "lnaCurrentMa", "label": "Ch1 LNA I (mA)", "type": "range", "min": 0, "max": 500, "step": 5 },
+    { "id": "lnaVoltageV", "label": "Ch1 LNA V (V)", "type": "range", "min": 0, "max": 6, "step": 0.1 },
+    { "id": "piCurrentMa", "label": "Ch2 Pi I (mA)", "type": "range", "min": 0, "max": 1600, "step": 25 },
+    { "id": "piVoltageV", "label": "Ch2 Pi V (V)", "type": "range", "min": 4.0, "max": 5.5, "step": 0.05 },
+    { "id": "fanCurrentMa", "label": "Ch3 Fan I (mA)", "type": "range", "min": 0, "max": 500, "step": 5 },
+    { "id": "fanVoltageV", "label": "Ch3 Fan V (V)", "type": "range", "min": 0, "max": 14, "step": 0.2 }
+  ]
+}

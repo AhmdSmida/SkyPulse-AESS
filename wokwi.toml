@@ -1,0 +1,30 @@
+[wokwi]
+version = 1
+firmware = '.pio/build/esp32s3-wokwi/firmware.bin'
+elf = '.pio/build/esp32s3-wokwi/firmware.elf'
+rfc2217ServerPort = 4000
+vcdFile = 'docs/icd/skypulse-i2c-capture.vcd'
+
+[[chip]]
+name = 'bme280'
+binary = 'hardware/wokwi-sim/chips/bme280.chip.wasm'
+
+[[chip]]
+name = 'tmp117'
+binary = 'hardware/wokwi-sim/chips/tmp117.chip.wasm'
+
+[[chip]]
+name = 'bmi088'
+binary = 'hardware/wokwi-sim/chips/bmi088.chip.wasm'
+
+[[chip]]
+name = 'lis3dh'
+binary = 'hardware/wokwi-sim/chips/lis3dh.chip.wasm'
+
+[[chip]]
+name = 'ina3221'
+binary = 'hardware/wokwi-sim/chips/ina3221.chip.wasm'
+
+[[chip]]
+name = 'inmp441'
+binary = 'hardware/wokwi-sim/chips/inmp441.chip.wasm'

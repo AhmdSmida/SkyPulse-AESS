@@ -1,0 +1,29 @@
+# PlatformIO and firmware build artifacts
+.pio/
+build/
+*.o
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+
+# Compiled Wokwi WebAssembly chips (rebuildable locally via wokwi-cli)
+hardware/wokwi-sim/chips/*.chip.wasm
+
+# Python / Jupyter artifacts
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+
+# KiCad temporary and backup files
+*.kicad_pcb-bak
+*.kicad_sch-bak
+*-backups/
+fp-info-cache
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vscode/.browse.c_cpp.db*

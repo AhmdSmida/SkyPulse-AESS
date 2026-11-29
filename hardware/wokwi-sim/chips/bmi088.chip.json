@@ -1,0 +1,20 @@
+{
+  "name": "BMI088 6-DoF IMU",
+  "author": "SkyPulse AESS",
+  "pins": [
+    "VDD", "VDDIO", "GND", "PS", "SCx", "SDx", "CSB1",
+    "SDO1", "SDO2", "CSB2", "INT4", "INT3", "INT2", "INT1"
+  ],
+  "display": {
+    "width": 112,
+    "height": 120
+  },
+  "controls": [
+    { "id": "accelX", "label": "Accel X (g)", "type": "range", "min": -6, "max": 6, "step": 0.05 },
+    { "id": "accelY", "label": "Accel Y (g)", "type": "range", "min": -6, "max": 6, "step": 0.05 },
+    { "id": "accelZ", "label": "Accel Z (g)", "type": "range", "min": -6, "max": 6, "step": 0.05 },
+    { "id": "gyroX", "label": "Gyro X (dps)", "type": "range", "min": -250, "max": 250, "step": 1 },
+    { "id": "gyroY", "label": "Gyro Y (dps)", "type": "range", "min": -250, "max": 250, "step": 1 },
+    { "id": "gyroZ", "label": "Gyro Z (dps)", "type": "range", "min": -250, "max": 250, "step": 1 }
+  ]
+}

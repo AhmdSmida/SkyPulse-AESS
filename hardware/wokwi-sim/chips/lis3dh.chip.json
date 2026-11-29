@@ -1,0 +1,17 @@
+{
+  "name": "LIS3DH Shock Accelerometer",
+  "author": "SkyPulse AESS",
+  "pins": [
+    "VDD", "VDD_IO", "GND", "SCL", "SDA", "SA0",
+    "ADC3", "ADC2", "ADC1", "INT2", "INT1", "CS"
+  ],
+  "display": {
+    "width": 104,
+    "height": 104
+  },
+  "controls": [
+    { "id": "shockX", "label": "Shock X (g)", "type": "range", "min": -2, "max": 2, "step": 0.05 },
+    { "id": "shockY", "label": "Shock Y (g)", "type": "range", "min": -2, "max": 2, "step": 0.05 },
+    { "id": "shockZ", "label": "Shock Z (g)", "type": "range", "min": -2, "max": 2, "step": 0.05 }
+  ]
+}
