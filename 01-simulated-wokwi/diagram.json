@@ -10,7 +10,13 @@
       "left": -197.03,
       "attrs": {}
     },
-    { "type": "chip-bme280", "id": "bme280", "top": 298.62, "left": -859.2, "attrs": {} },
+    {
+      "type": "chip-bme280",
+      "id": "bme280",
+      "top": 298.62,
+      "left": -859.2,
+      "attrs": {}
+    },
     {
       "type": "chip-tmp117",
       "id": "tmp117_lna",
@@ -18,7 +24,13 @@
       "left": -696,
       "attrs": { "addr": "72", "temperature": "38.5" }
     },
-    { "type": "chip-spi_sram", "id": "ext_sram", "top": -152.58, "left": -379.2, "attrs": {} },
+    {
+      "type": "chip-spi_sram",
+      "id": "ext_sram",
+      "top": -152.58,
+      "left": -379.2,
+      "attrs": {}
+    },
     {
       "type": "chip-tmp117",
       "id": "tmp117_sdr",
@@ -33,12 +45,48 @@
       "left": -696,
       "attrs": { "addr": "74", "temperature": "49.5" }
     },
-    { "type": "chip-bmi088", "id": "bmi088", "top": 298.62, "left": -369.6, "attrs": {} },
-    { "type": "chip-lis3dh", "id": "lis3dh", "top": 298.62, "left": -542.4, "attrs": {} },
-    { "type": "chip-ina3221", "id": "ina3221", "top": -66.18, "left": -43.2, "attrs": {} },
-    { "type": "chip-inmp441", "id": "inmp441", "top": 298.62, "left": -1041.6, "attrs": {} },
-    { "type": "wokwi-slide-switch", "id": "sw_mains", "top": 119.6, "left": 175.9, "attrs": {} },
-    { "type": "chip-ups_bq25185", "id": "ups_card", "top": 183.42, "left": 264, "attrs": {} },
+    {
+      "type": "chip-bmi088",
+      "id": "bmi088",
+      "top": 298.62,
+      "left": -369.6,
+      "attrs": {}
+    },
+    {
+      "type": "chip-lis3dh",
+      "id": "lis3dh",
+      "top": 298.62,
+      "left": -542.4,
+      "attrs": {}
+    },
+    {
+      "type": "chip-ina3221",
+      "id": "ina3221",
+      "top": -66.18,
+      "left": -43.2,
+      "attrs": {}
+    },
+    {
+      "type": "chip-inmp441",
+      "id": "inmp441",
+      "top": 298.62,
+      "left": -1041.6,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-slide-switch",
+      "id": "sw_mains",
+      "top": 119.6,
+      "left": 175.9,
+      "attrs": {}
+    },
+    {
+      "type": "chip-ups_bq25185",
+      "id": "ups_card",
+      "top": 183.42,
+      "left": 264,
+      "attrs": {}
+    },
     {
       "type": "chip-lifepo4",
       "id": "batt_lifepo4",
@@ -91,6 +139,7 @@
     [ "esp:GND.2", "lis3dh:GND", "black", [ "h9.6", "v-38.4", "h-460.8", "v278.4" ] ],
     [ "esp:17", "lis3dh:SDA", "cyan", [ "h0" ] ],
     [ "esp:18", "lis3dh:SCL", "purple", [ "h0" ] ],
+    [ "esp:3V3.2", "ina3221:VS", "red", [ "h-9.65", "v-144" ] ],
     [ "esp:3V3.2", "ina3221:VPU", "red", [ "h-19.25", "v-153.6" ] ],
     [ "esp:GND.3", "ina3221:GND", "black", [ "h19.2", "v-316.8" ] ],
     [ "esp:GND.3", "ina3221:A0", "black", [ "h19.2", "v-98.58", "v-151.02" ] ],

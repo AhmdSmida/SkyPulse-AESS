@@ -1,0 +1,46 @@
+[wokwi]
+version = 1
+firmware = '.pio/build/esp32s3-wokwi/firmware.bin'
+elf = '.pio/build/esp32s3-wokwi/firmware.elf'
+
+[[chip]]
+name = 'bme280'
+binary = 'chips/bme280.chip.wasm'
+
+[[chip]]
+name = 'tmp117'
+binary = 'chips/tmp117.chip.wasm'
+
+[[chip]]
+name = 'bmi088'
+binary = 'chips/bmi088.chip.wasm'
+
+[[chip]]
+name = 'lis3dh'
+binary = 'chips/lis3dh.chip.wasm'
+
+[[chip]]
+name = 'ina3221'
+binary = 'chips/ina3221.chip.wasm'
+
+[[chip]]
+name = 'inmp441'
+binary = 'chips/inmp441.chip.wasm'
+
+[[chip]]
+name = 'lifepo4'
+binary = 'chips/lifepo4.chip.wasm'
+
+[[chip]]
+name = 'spi_sram'
+binary = 'chips/spi_sram.chip.wasm'
+
+[[chip]]
+name = 'ups_bq25185'
+binary = 'chips/ups_bq25185.chip.wasm'
+
+[net]
+forward = []
+
+[logic]
+vcdFile = '../docs/icd/skypulse-i2c-capture.vcd'
