@@ -1,0 +1,9 @@
+{
+  "name": "16MB SPI SRAM (IS66WVS16M8)",
+  "author": "SkyPulse AESS",
+  "pins": ["CS", "MISO", "GND", "", "MOSI", "SCK", "VCC", ""],
+  "display": {
+    "width": 96,
+    "height": 56
+  }
+}

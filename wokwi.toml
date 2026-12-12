@@ -2,8 +2,6 @@
 version = 1
 firmware = '.pio/build/esp32s3-wokwi/firmware.bin'
 elf = '.pio/build/esp32s3-wokwi/firmware.elf'
-rfc2217ServerPort = 4000
-vcdFile = 'docs/icd/skypulse-i2c-capture.vcd'
 
 [[chip]]
 name = 'bme280'
@@ -28,3 +26,21 @@ binary = 'hardware/wokwi-sim/chips/ina3221.chip.wasm'
 [[chip]]
 name = 'inmp441'
 binary = 'hardware/wokwi-sim/chips/inmp441.chip.wasm'
+
+[[chip]]
+name = 'lifepo4'
+binary = 'hardware/wokwi-sim/chips/lifepo4.chip.wasm'
+
+[[chip]]
+name = 'spi_sram'
+binary = 'hardware/wokwi-sim/chips/spi_sram.chip.wasm'
+
+[[chip]]
+name = 'ups_bq25185'
+binary = 'hardware/wokwi-sim/chips/ups_bq25185.chip.wasm'
+
+[net]
+forward = []
+
+[logic]
+vcdFile = 'docs/icd/skypulse-i2c-capture.vcd'

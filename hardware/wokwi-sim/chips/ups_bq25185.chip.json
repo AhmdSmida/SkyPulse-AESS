@@ -1,0 +1,9 @@
+{
+  "name": "BQ25185 LiFePO4 UPS",
+  "author": "SkyPulse AESS",
+  "pins": ["VIN5V", "GND", "BAT+", "CHG", "VSENSE", "PG_OK", "SYS3V3", ""],
+  "display": {
+    "width": 128,
+    "height": 68
+  }
+}

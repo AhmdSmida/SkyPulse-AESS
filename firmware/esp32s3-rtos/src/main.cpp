@@ -1,289 +1,724 @@
 #include <Arduino.h>
 #include <Wire.h>
-#include <math.h>
+#include <SPI.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/event_groups.h>
+#include <freertos/semphr.h>
 
-static const int PIN_I2C_SDA   = 8;
-static const int PIN_I2C_SCL   = 9;
-static const int PIN_MIC_SD    = 4;  // ADC1_CH3 (Wokwi proxy) / I2S_SD (real HW)
-static const int PIN_MIC_SCK   = 5;  // I2S_SCK (real HW)
-static const int PIN_MIC_WS    = 6;  // I2S_WS  (real HW)
-static const int PIN_TMP_ALERT = 7;  // Wired-OR active-low TMP117 ALERT
-static const int PIN_INA_CRI   = 10; // Active-low INA3221 Critical Alert
-static const int PIN_INA_WAR   = 11; // Active-low INA3221 Warning Alert
-static const int PIN_BMI_INT1  = 12; // Active-high BMI088 Accel INT1
-static const int PIN_BMI_INT3  = 13; // Active-high BMI088 Gyro INT3
-static const int PIN_LIS_INT1  = 14; // Active-high LIS3DH Shock INT1
+// ============================================================================
+// SAMPLING, EXTERNAL SPI SRAM & BANDWIDTH CONFIGURATION
+// ============================================================================
+#define SERIAL_PREVIEW_CSV     1
+#define SAMPLE_FREQ_HZ         20       // Optimal 20 Hz (configurable 1..50 Hz)
+#define SAMPLE_PERIOD_MS       (1000 / SAMPLE_FREQ_HZ)
 
+// External 16 MB SPI SRAM (IS66WVS16M8 / APS12804L):
+// Holds 160,000 packed binary samples (16.32 MB) = 2h 13m @ 20 Hz!
+#define EXT_SRAM_SIZE_BYTES    (16UL * 1024UL * 1024UL)
+#define MAX_EXT_SAMPLES        160000UL
+
+// Bandwidth-Adaptive Link Payload Ceiling (max bytes per single cloud TX):
+// - In Normal Mode: sends all newly sampled rows immediately (no 20-row delay)
+// - After Pass-Quiet: sends the ENTIRE pass in 1 message if <= this limit,
+//   or splits into full-bandwidth chunks of this size if larger.
+#define MAX_LINK_PAYLOAD_BYTES 16384UL
+#define CSV_ROW_MAX_LEN        160
+
+// Pass-Quiet Mode (supports up to 2 hours = 7200 seconds)
+#define DEFAULT_PASS_SEC       30UL
+#define MAX_PASS_SEC           7200UL   // 2-hour maximum satellite pass window
+#define WDT_STALL_TIMEOUT_MS   4000UL
+
+// ============================================================================
+// MULTI-CHANNEL PIN MAP (ESP32-S3-DevKitC-1 — Zero Pin Collisions)
+// ============================================================================
+// Channel 1: I2C0 (BME280 Temp+Hum, 3x TMP117, INA3221)
+static const int PIN_I2C0_SDA  = 8;
+static const int PIN_I2C0_SCL  = 9;
+
+// Channel 2: I2C1 (BMI088, LIS3DH)
+static const int PIN_I2C1_SDA  = 17;
+static const int PIN_I2C1_SCL  = 18;
+
+// Channel 3: Acoustic (INMP441) + Fallback Power (1S LiFePO4 + BQ25185 UPS)
+static const int PIN_MIC_SD    = 4;
+static const int PIN_BATT_ADC  = 1;
+static const int PIN_MAINS_OK  = 2;
+
+// External Storage Bus: Hardware SPI (16 MB SPI SRAM)
+static const int PIN_SRAM_CS   = 10;
+static const int PIN_SRAM_MOSI = 11;
+static const int PIN_SRAM_SCK  = 12;
+static const int PIN_SRAM_MISO = 13;
+
+// I2C Addresses
 static const uint8_t ADDR_BME280   = 0x76;
 static const uint8_t ADDR_TMP_LNA  = 0x48;
 static const uint8_t ADDR_TMP_SDR  = 0x49;
 static const uint8_t ADDR_TMP_PI   = 0x4A;
+static const uint8_t ADDR_INA3221  = 0x40;
 static const uint8_t ADDR_BMI_ACC  = 0x18;
 static const uint8_t ADDR_BMI_GYRO = 0x68;
 static const uint8_t ADDR_LIS3DH   = 0x19;
-static const uint8_t ADDR_INA3221  = 0x40;
 
-typedef struct {
+// ============================================================================
+// PACKED BINARY SAMPLE RECORD (102 Bytes — Stored in External SPI SRAM)
+// ============================================================================
+typedef struct __attribute__((packed)) {
   uint32_t sample_id;
   uint32_t uptime_ms;
-  float bme_t_c, bme_rh, bme_hpa;
+  uint8_t  mains_ok;
+  float    batt_v;
+  uint8_t  batt_soc;
+  float    bme_t_c, bme_rh;
+  float    tmp_lna_c, tmp_sdr_c, tmp_pi_c;
+  float    bmi_ax, bmi_ay, bmi_az;
+  float    bmi_gx, bmi_gy, bmi_gz;
+  float    lis_ax, lis_ay, lis_az;
+  float    ina_lna_v, ina_lna_ma;
+  float    ina_pi_v,  ina_pi_ma;
+  float    ina_fan_v, ina_fan_ma;
+  float    mic_db_spl, mic_dbfs;
+} SkyPulseSample_t;
+
+// ============================================================================
+// PARALLEL CHANNEL DATA & SYNC
+// ============================================================================
+typedef struct {
+  float bme_t_c, bme_rh;
   float tmp_lna_c, tmp_sdr_c, tmp_pi_c;
+  float ina_lna_v, ina_lna_ma;
+  float ina_pi_v,  ina_pi_ma;
+  float ina_fan_v, ina_fan_ma;
+} Ch1_I2C0_Data_t;
+
+typedef struct {
   float bmi_ax, bmi_ay, bmi_az;
   float bmi_gx, bmi_gy, bmi_gz;
   float lis_ax, lis_ay, lis_az;
-  float ina_lna_ma, ina_lna_v;
-  float ina_pi_ma,  ina_pi_v;
-  float ina_fan_ma, ina_fan_v;
+} Ch2_I2C1_Data_t;
+
+typedef struct {
   float mic_db_spl, mic_dbfs;
-  bool alert_tmp, alert_cri, alert_war, int_bmi_a, int_bmi_g, int_lis;
-} SkyPulseFrame_t;
+  bool mains_ok;
+  float batt_v;
+  uint8_t batt_soc;
+} Ch3_AudioPwr_Data_t;
 
-static QueueHandle_t xFrameQueue = nullptr;
-static SemaphoreHandle_t xI2cMutex = nullptr;
-static volatile uint32_t g_hb_sample = 0;
+static Ch1_I2C0_Data_t     g_ch1Data = {};
+static Ch2_I2C1_Data_t     g_ch2Data = {};
+static Ch3_AudioPwr_Data_t g_ch3Data = {};
 
-static uint16_t dig_T1 = 16384, dig_P1 = 32768;
-static int16_t  dig_T2 = 16384, dig_T3 = 0, dig_H2 = 256;
+static EventGroupHandle_t xSyncGroup = nullptr;
+static constexpr EventBits_t BIT_START_CH1  = (1 << 0);
+static constexpr EventBits_t BIT_START_CH2  = (1 << 1);
+static constexpr EventBits_t BIT_START_CH3  = (1 << 2);
+static constexpr EventBits_t BIT_DONE_CH1   = (1 << 3);
+static constexpr EventBits_t BIT_DONE_CH2   = (1 << 4);
+static constexpr EventBits_t BIT_DONE_CH3   = (1 << 5);
+static constexpr EventBits_t ALL_START_BITS = BIT_START_CH1 | BIT_START_CH2 | BIT_START_CH3;
+static constexpr EventBits_t ALL_DONE_BITS  = BIT_DONE_CH1  | BIT_DONE_CH2  | BIT_DONE_CH3;
 
-static bool i2c_write_reg(uint8_t addr, uint8_t reg, uint8_t val) {
-  Wire.beginTransmission(addr);
-  Wire.write(reg);
-  Wire.write(val);
-  return Wire.endTransmission() == 0;
+// ============================================================================
+// EXTERNAL SPI SRAM RING CONTROLLER & PASS-QUIET STATE
+// ============================================================================
+typedef enum : uint8_t {
+  COMMS_NORMAL = 0,       // Sends all newly sampled rows immediately
+  COMMS_PASS_QUIET,       // RF silent during pass (up to 2h); logs to SPI SRAM
+  COMMS_POST_PASS_DRAIN   // Restores link; sends full pass or bandwidth-max chunks
+} CommsState_t;
+
+static volatile CommsState_t g_commsState       = COMMS_NORMAL;
+static volatile bool         g_passStartPending = false;
+static volatile uint32_t     g_passDurationMs   = DEFAULT_PASS_SEC * 1000UL;
+static uint32_t              g_passStartMs      = 0;
+
+static uint32_t s_extHead  = 0;
+static uint32_t s_extTail  = 0;
+static uint32_t s_extCount = 0;
+
+static SemaphoreHandle_t xSramMutex    = nullptr;
+static TaskHandle_t      xTxTaskHandle = nullptr;
+static volatile uint32_t g_hb_sample   = 0;
+static volatile uint32_t g_hb_tx       = 0;
+
+// Outbound payload buffer + Last-Message Backup buffer in internal DRAM
+static char     s_txPayload[MAX_LINK_PAYLOAD_BYTES];
+static char     s_backupPayload[MAX_LINK_PAYLOAD_BYTES];
+static uint32_t s_backupMsgId    = 0;
+static uint32_t s_backupRowCount = 0;
+static size_t   s_backupLen      = 0;
+static bool     g_hasBackup      = false;
+static volatile bool g_resendLastRequested = false;
+
+// ============================================================================
+// HARDWARE SPI SRAM DRIVER (20 MHz)
+// ============================================================================
+static SPIClass s_sramSpi(FSPI);
+
+static void ext_sram_write_bytes(uint32_t addr, const uint8_t *src, size_t len) {
+  s_sramSpi.beginTransaction(SPISettings(20000000, MSBFIRST, SPI_MODE0));
+  digitalWrite(PIN_SRAM_CS, LOW);
+  s_sramSpi.transfer(0x02); // WRITE opcode
+  s_sramSpi.transfer((addr >> 16) & 0xFF);
+  s_sramSpi.transfer((addr >> 8)  & 0xFF);
+  s_sramSpi.transfer(addr & 0xFF);
+  for (size_t i = 0; i < len; i++) {
+    s_sramSpi.transfer(src[i]);
+  }
+  digitalWrite(PIN_SRAM_CS, HIGH);
+  s_sramSpi.endTransaction();
 }
 
-static bool i2c_read_bytes(uint8_t addr, uint8_t reg, uint8_t *buf, size_t len) {
-  Wire.beginTransmission(addr);
-  Wire.write(reg);
-  if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom((int)addr, (int)len) != (int)len) return false;
-  for (size_t i = 0; i < len; i++) buf[i] = Wire.read();
+static void ext_sram_read_bytes(uint32_t addr, uint8_t *dst, size_t len) {
+  s_sramSpi.beginTransaction(SPISettings(20000000, MSBFIRST, SPI_MODE0));
+  digitalWrite(PIN_SRAM_CS, LOW);
+  s_sramSpi.transfer(0x03); // READ opcode
+  s_sramSpi.transfer((addr >> 16) & 0xFF);
+  s_sramSpi.transfer((addr >> 8)  & 0xFF);
+  s_sramSpi.transfer(addr & 0xFF);
+  for (size_t i = 0; i < len; i++) {
+    dst[i] = s_sramSpi.transfer(0x00);
+  }
+  digitalWrite(PIN_SRAM_CS, HIGH);
+  s_sramSpi.endTransaction();
+}
+
+static uint32_t ext_ring_push(const SkyPulseSample_t &sample) {
+  uint32_t count = 0;
+  if (xSemaphoreTake(xSramMutex, pdMS_TO_TICKS(30)) == pdTRUE) {
+    uint32_t byte_addr = s_extHead * (uint32_t)sizeof(SkyPulseSample_t);
+    ext_sram_write_bytes(byte_addr, (const uint8_t *)&sample, sizeof(SkyPulseSample_t));
+
+    s_extHead = (s_extHead + 1UL) % MAX_EXT_SAMPLES;
+    if (s_extCount == MAX_EXT_SAMPLES) {
+      s_extTail = (s_extTail + 1UL) % MAX_EXT_SAMPLES; // Drop oldest if > 2h13m
+    } else {
+      s_extCount++;
+    }
+    count = s_extCount;
+    xSemaphoreGive(xSramMutex);
+  }
+  return count;
+}
+
+static uint32_t ext_ring_count() {
+  uint32_t count = 0;
+  if (xSemaphoreTake(xSramMutex, pdMS_TO_TICKS(30)) == pdTRUE) {
+    count = s_extCount;
+    xSemaphoreGive(xSramMutex);
+  }
+  return count;
+}
+
+static bool ext_ring_peek(SkyPulseSample_t &out) {
+  bool ok = false;
+  if (xSemaphoreTake(xSramMutex, pdMS_TO_TICKS(30)) == pdTRUE) {
+    if (s_extCount > 0) {
+      uint32_t byte_addr = s_extTail * (uint32_t)sizeof(SkyPulseSample_t);
+      ext_sram_read_bytes(byte_addr, (uint8_t *)&out, sizeof(SkyPulseSample_t));
+      ok = true;
+    }
+    xSemaphoreGive(xSramMutex);
+  }
+  return ok;
+}
+
+static void ext_ring_advance_tail() {
+  if (xSemaphoreTake(xSramMutex, pdMS_TO_TICKS(30)) == pdTRUE) {
+    if (s_extCount > 0) {
+      s_extTail = (s_extTail + 1UL) % MAX_EXT_SAMPLES;
+      s_extCount--;
+    }
+    xSemaphoreGive(xSramMutex);
+  }
+}
+
+// ============================================================================
+// MULTI-BUS I2C HELPERS
+// ============================================================================
+static uint16_t dig_T1 = 16384;
+static int16_t  dig_T2 = 16384, dig_T3 = 0, dig_H2 = 256;
+
+static bool i2c_write_reg(TwoWire &bus, uint8_t addr, uint8_t reg, uint8_t val) {
+  bus.beginTransmission(addr);
+  bus.write(reg);
+  bus.write(val);
+  return bus.endTransmission() == 0;
+}
+
+static bool i2c_read_bytes(TwoWire &bus, uint8_t addr, uint8_t reg, uint8_t *buf, size_t len) {
+  bus.beginTransmission(addr);
+  bus.write(reg);
+  if (bus.endTransmission(false) != 0) return false;
+  if (bus.requestFrom((int)addr, (int)len) != (int)len) return false;
+  for (size_t i = 0; i < len; i++) buf[i] = bus.read();
   return true;
 }
 
-static uint16_t i2c_read_u16_be(uint8_t addr, uint8_t reg) {
+static uint16_t i2c_read_u16_be(TwoWire &bus, uint8_t addr, uint8_t reg) {
   uint8_t b[2] = {0, 0};
-  if (!i2c_read_bytes(addr, reg, b, 2)) return 0;
+  if (!i2c_read_bytes(bus, addr, reg, b, 2)) return 0;
   return ((uint16_t)b[0] << 8) | b[1];
 }
 
-static void init_and_verify_sensors() {
-  uint8_t id = 0;
-  Serial.println("=== SkyPulse Hardware Identity Self-Test ===");
+static uint8_t lifepo4_soc_pct(float v) {
+  if (v >= 3.40f) return 100;
+  if (v >= 3.32f) return (uint8_t)(80.0f + (v - 3.32f) * (20.0f / 0.08f));
+  if (v >= 3.25f) return (uint8_t)(40.0f + (v - 3.25f) * (40.0f / 0.07f));
+  if (v >= 3.10f) return (uint8_t)(15.0f + (v - 3.10f) * (25.0f / 0.15f));
+  if (v >= 2.80f) return (uint8_t)((v - 2.80f) * (15.0f / 0.30f));
+  return 0;
+}
 
-  i2c_read_bytes(ADDR_BME280, 0xD0, &id, 1);
-  Serial.printf("BME280  @ 0x%02X -> ID=0x%02X (%s)\n", ADDR_BME280, id, (id == 0x60) ? "OK" : "ERR");
-  uint8_t cal[8] = {0};
-  if (i2c_read_bytes(ADDR_BME280, 0x88, cal, 8)) {
+static void init_all_channels() {
+  uint8_t cal[6] = {0};
+  if (i2c_read_bytes(Wire, ADDR_BME280, 0x88, cal, 6)) {
     dig_T1 = (uint16_t)(cal[0] | (cal[1] << 8));
     dig_T2 = (int16_t)(cal[2] | (cal[3] << 8));
     dig_T3 = (int16_t)(cal[4] | (cal[5] << 8));
-    dig_P1 = (uint16_t)(cal[6] | (cal[7] << 8));
   }
   uint8_t h2b[2] = {0};
-  if (i2c_read_bytes(ADDR_BME280, 0xE1, h2b, 2)) dig_H2 = (int16_t)(h2b[0] | (h2b[1] << 8));
-  i2c_write_reg(ADDR_BME280, 0xF2, 0x01);
-  i2c_write_reg(ADDR_BME280, 0xF4, 0x27);
-
-  const uint8_t tmp_addrs[3] = { ADDR_TMP_LNA, ADDR_TMP_SDR, ADDR_TMP_PI };
-  const char *tmp_names[3]   = { "TMP117_LNA", "TMP117_SDR", "TMP117_PI " };
-  for (int i = 0; i < 3; i++) {
-    uint16_t tid = i2c_read_u16_be(tmp_addrs[i], 0x0F);
-    Serial.printf("%s @ 0x%02X -> ID=0x%04X (%s)\n", tmp_names[i], tmp_addrs[i], tid, (tid == 0x0117) ? "OK" : "ERR");
+  if (i2c_read_bytes(Wire, ADDR_BME280, 0xE1, h2b, 2)) {
+    dig_H2 = (int16_t)(h2b[0] | (h2b[1] << 8));
   }
+  i2c_write_reg(Wire,  ADDR_BME280,   0xF2, 0x01); // Humidity 1x
+  i2c_write_reg(Wire,  ADDR_BME280,   0xF4, 0x23); // Temp 1x, Pressure SKIPPED, Normal
 
-  i2c_read_bytes(ADDR_BMI_ACC, 0x00, &id, 1);
-  Serial.printf("BMI088A @ 0x%02X -> ID=0x%02X (%s)\n", ADDR_BMI_ACC, id, (id == 0x1E) ? "OK" : "ERR");
-  i2c_write_reg(ADDR_BMI_ACC, 0x7D, 0x04);
-  i2c_write_reg(ADDR_BMI_ACC, 0x41, 0x01);
-
-  i2c_read_bytes(ADDR_BMI_GYRO, 0x00, &id, 1);
-  Serial.printf("BMI088G @ 0x%02X -> ID=0x%02X (%s)\n", ADDR_BMI_GYRO, id, (id == 0x0F) ? "OK" : "ERR");
-  i2c_write_reg(ADDR_BMI_GYRO, 0x0F, 0x00);
-
-  i2c_read_bytes(ADDR_LIS3DH, 0x0F, &id, 1);
-  Serial.printf("LIS3DH  @ 0x%02X -> ID=0x%02X (%s)\n", ADDR_LIS3DH, id, (id == 0x33) ? "OK" : "ERR");
-  i2c_write_reg(ADDR_LIS3DH, 0x20, 0x57);
-  i2c_write_reg(ADDR_LIS3DH, 0x23, 0x88);
-
-  uint16_t mfr = i2c_read_u16_be(ADDR_INA3221, 0xFE);
-  uint16_t die = i2c_read_u16_be(ADDR_INA3221, 0xFF);
-  Serial.printf("INA3221 @ 0x%02X -> MFR=0x%04X DIE=0x%04X (%s)\n",
-                ADDR_INA3221, mfr, die, (mfr == 0x5449 && die == 0x3220) ? "OK" : "ERR");
-  Serial.printf("INMP441 @ GPIO%d (ADC1 proxy; real HW I2S SCK=%d WS=%d SD=%d)\n",
-                PIN_MIC_SD, PIN_MIC_SCK, PIN_MIC_WS, PIN_MIC_SD);
-  Serial.println("============================================");
+  i2c_write_reg(Wire1, ADDR_BMI_ACC,  0x7D, 0x04);
+  i2c_write_reg(Wire1, ADDR_BMI_ACC,  0x41, 0x01);
+  i2c_write_reg(Wire1, ADDR_BMI_GYRO, 0x0F, 0x00);
+  i2c_write_reg(Wire1, ADDR_LIS3DH,   0x20, 0x67); // 200 Hz ODR on LIS3DH
+  i2c_write_reg(Wire1, ADDR_LIS3DH,   0x23, 0x88);
 }
 
-static void Task_SampleSensors(void *pvParameters) {
+// ============================================================================
+// STAGE 1: PARALLEL RAW SENSOR SAMPLING TASKS (Priority 4)
+// ============================================================================
+static void Task_Ch1_I2C0(void *pvParameters) {
   (void)pvParameters;
-  TickType_t xLastWake = xTaskGetTickCount();
-  const TickType_t xPeriod = pdMS_TO_TICKS(1000);
-  uint32_t seq = 0;
-
   for (;;) {
-    SkyPulseFrame_t f = {};
-    f.sample_id = ++seq;
-    f.uptime_ms = millis();
+    xEventGroupWaitBits(xSyncGroup, BIT_START_CH1, pdTRUE, pdTRUE, portMAX_DELAY);
 
-    if (xSemaphoreTake(xI2cMutex, pdMS_TO_TICKS(250)) == pdTRUE) {
-      uint8_t bme[8] = {0};
-      if (i2c_read_bytes(ADDR_BME280, 0xF7, bme, 8)) {
-        int32_t adc_p = ((int32_t)bme[0] << 12) | ((int32_t)bme[1] << 4) | (bme[2] >> 4);
-        int32_t adc_t = ((int32_t)bme[3] << 12) | ((int32_t)bme[4] << 4) | (bme[5] >> 4);
-        int32_t adc_h = ((int32_t)bme[6] << 8)  | bme[7];
-        float t_fine  = ((adc_t / 16384.0f) - (dig_T1 / 1024.0f)) * (float)dig_T2;
-        f.bme_t_c     = t_fine / 5120.0f;
-        f.bme_hpa     = ((1048576.0f - adc_p) * 6250.0f / (float)dig_P1) / 100.0f;
-        f.bme_rh      = adc_h * ((float)dig_H2 / 65536.0f);
-      }
-
-      f.tmp_lna_c = ((int16_t)i2c_read_u16_be(ADDR_TMP_LNA, 0x00)) * 0.0078125f;
-      f.tmp_sdr_c = ((int16_t)i2c_read_u16_be(ADDR_TMP_SDR, 0x00)) * 0.0078125f;
-      f.tmp_pi_c  = ((int16_t)i2c_read_u16_be(ADDR_TMP_PI,  0x00)) * 0.0078125f;
-
-      uint8_t acc[6] = {0}, gyr[6] = {0};
-      if (i2c_read_bytes(ADDR_BMI_ACC, 0x12, acc, 6)) {
-        f.bmi_ax = (int16_t)(acc[0] | (acc[1] << 8)) / 5460.0f;
-        f.bmi_ay = (int16_t)(acc[2] | (acc[3] << 8)) / 5460.0f;
-        f.bmi_az = (int16_t)(acc[4] | (acc[5] << 8)) / 5460.0f;
-      }
-      if (i2c_read_bytes(ADDR_BMI_GYRO, 0x02, gyr, 6)) {
-        f.bmi_gx = (int16_t)(gyr[0] | (gyr[1] << 8)) / 16.384f;
-        f.bmi_gy = (int16_t)(gyr[2] | (gyr[3] << 8)) / 16.384f;
-        f.bmi_gz = (int16_t)(gyr[4] | (gyr[5] << 8)) / 16.384f;
-      }
-
-      uint8_t lis[6] = {0};
-      if (i2c_read_bytes(ADDR_LIS3DH, 0x28 | 0x80, lis, 6)) {
-        f.lis_ax = (((int16_t)(lis[0] | (lis[1] << 8))) >> 4) * 0.001f;
-        f.lis_ay = (((int16_t)(lis[2] | (lis[3] << 8))) >> 4) * 0.001f;
-        f.lis_az = (((int16_t)(lis[4] | (lis[5] << 8))) >> 4) * 0.001f;
-      }
-
-      f.ina_lna_ma = (((int16_t)i2c_read_u16_be(ADDR_INA3221, 0x01)) >> 3) * 0.4f;
-      f.ina_lna_v  = (((int16_t)i2c_read_u16_be(ADDR_INA3221, 0x02)) >> 3) * 0.008f;
-      f.ina_pi_ma  = (((int16_t)i2c_read_u16_be(ADDR_INA3221, 0x03)) >> 3) * 0.4f;
-      f.ina_pi_v   = (((int16_t)i2c_read_u16_be(ADDR_INA3221, 0x04)) >> 3) * 0.008f;
-      f.ina_fan_ma = (((int16_t)i2c_read_u16_be(ADDR_INA3221, 0x05)) >> 3) * 0.4f;
-      f.ina_fan_v  = (((int16_t)i2c_read_u16_be(ADDR_INA3221, 0x06)) >> 3) * 0.008f;
-
-      xSemaphoreGive(xI2cMutex);
+    Ch1_I2C0_Data_t d = {};
+    uint8_t bme[5] = {0};
+    if (i2c_read_bytes(Wire, ADDR_BME280, 0xFA, bme, 5)) {
+      int32_t adc_t = ((int32_t)bme[0] << 12) | ((int32_t)bme[1] << 4) | (bme[2] >> 4);
+      int32_t adc_h = ((int32_t)bme[3] << 8)  | bme[4];
+      float t_fine  = ((adc_t / 16384.0f) - (dig_T1 / 1024.0f)) * (float)dig_T2;
+      d.bme_t_c     = t_fine / 5120.0f;
+      d.bme_rh      = adc_h * ((float)dig_H2 / 65536.0f);
     }
 
-    uint32_t mv = analogReadMilliVolts(PIN_MIC_SD);
-    f.mic_db_spl = 30.0f + (mv / 3300.0f) * 90.0f;
-    f.mic_dbfs   = f.mic_db_spl - 120.0f;
+    d.tmp_lna_c  = ((int16_t)i2c_read_u16_be(Wire, ADDR_TMP_LNA, 0x00)) * 0.0078125f;
+    d.tmp_sdr_c  = ((int16_t)i2c_read_u16_be(Wire, ADDR_TMP_SDR, 0x00)) * 0.0078125f;
+    d.tmp_pi_c   = ((int16_t)i2c_read_u16_be(Wire, ADDR_TMP_PI,  0x00)) * 0.0078125f;
 
-    f.alert_tmp = (digitalRead(PIN_TMP_ALERT) == LOW);
-    f.alert_cri = (digitalRead(PIN_INA_CRI) == LOW);
-    f.alert_war = (digitalRead(PIN_INA_WAR) == LOW);
-    f.int_bmi_a = (digitalRead(PIN_BMI_INT1) == HIGH);
-    f.int_bmi_g = (digitalRead(PIN_BMI_INT3) == HIGH);
-    f.int_lis   = (digitalRead(PIN_LIS_INT1) == HIGH);
+    d.ina_lna_ma = (((int16_t)i2c_read_u16_be(Wire, ADDR_INA3221, 0x01)) >> 3) * 0.4f;
+    d.ina_lna_v  = (((int16_t)i2c_read_u16_be(Wire, ADDR_INA3221, 0x02)) >> 3) * 0.008f;
+    d.ina_pi_ma  = (((int16_t)i2c_read_u16_be(Wire, ADDR_INA3221, 0x03)) >> 3) * 0.4f;
+    d.ina_pi_v   = (((int16_t)i2c_read_u16_be(Wire, ADDR_INA3221, 0x04)) >> 3) * 0.008f;
+    d.ina_fan_ma = (((int16_t)i2c_read_u16_be(Wire, ADDR_INA3221, 0x05)) >> 3) * 0.4f;
+    d.ina_fan_v  = (((int16_t)i2c_read_u16_be(Wire, ADDR_INA3221, 0x06)) >> 3) * 0.008f;
+
+    g_ch1Data = d;
+    xEventGroupSetBits(xSyncGroup, BIT_DONE_CH1);
+  }
+}
+
+static void Task_Ch2_I2C1(void *pvParameters) {
+  (void)pvParameters;
+  for (;;) {
+    xEventGroupWaitBits(xSyncGroup, BIT_START_CH2, pdTRUE, pdTRUE, portMAX_DELAY);
+
+    Ch2_I2C1_Data_t d = {};
+    uint8_t acc[6] = {0}, gyr[6] = {0}, lis[6] = {0};
+
+    if (i2c_read_bytes(Wire1, ADDR_BMI_ACC, 0x12, acc, 6)) {
+      d.bmi_ax = (int16_t)(acc[0] | (acc[1] << 8)) / 5460.0f;
+      d.bmi_ay = (int16_t)(acc[2] | (acc[3] << 8)) / 5460.0f;
+      d.bmi_az = (int16_t)(acc[4] | (acc[5] << 8)) / 5460.0f;
+    }
+    if (i2c_read_bytes(Wire1, ADDR_BMI_GYRO, 0x02, gyr, 6)) {
+      d.bmi_gx = (int16_t)(gyr[0] | (gyr[1] << 8)) / 16.384f;
+      d.bmi_gy = (int16_t)(gyr[2] | (gyr[3] << 8)) / 16.384f;
+      d.bmi_gz = (int16_t)(gyr[4] | (gyr[5] << 8)) / 16.384f;
+    }
+    if (i2c_read_bytes(Wire1, ADDR_LIS3DH, 0x28 | 0x80, lis, 6)) {
+      d.lis_ax = (((int16_t)(lis[0] | (lis[1] << 8))) >> 4) * 0.001f;
+      d.lis_ay = (((int16_t)(lis[2] | (lis[3] << 8))) >> 4) * 0.001f;
+      d.lis_az = (((int16_t)(lis[4] | (lis[5] << 8))) >> 4) * 0.001f;
+    }
+
+    g_ch2Data = d;
+    xEventGroupSetBits(xSyncGroup, BIT_DONE_CH2);
+  }
+}
+
+static void Task_Ch3_AudioPwr(void *pvParameters) {
+  (void)pvParameters;
+  for (;;) {
+    xEventGroupWaitBits(xSyncGroup, BIT_START_CH3, pdTRUE, pdTRUE, portMAX_DELAY);
+
+    Ch3_AudioPwr_Data_t d = {};
+    uint32_t mic_mv  = analogReadMilliVolts(PIN_MIC_SD);
+    d.mic_db_spl     = 30.0f + (mic_mv / 3300.0f) * 90.0f;
+    d.mic_dbfs       = d.mic_db_spl - 120.0f;
+
+    d.mains_ok       = (digitalRead(PIN_MAINS_OK) == HIGH);
+    uint32_t batt_mv = analogReadMilliVolts(PIN_BATT_ADC);
+    d.batt_v         = 2.50f + (batt_mv / 3300.0f) * 1.15f;
+    d.batt_soc       = lifepo4_soc_pct(d.batt_v);
+
+    g_ch3Data = d;
+    xEventGroupSetBits(xSyncGroup, BIT_DONE_CH3);
+  }
+}
+
+// ============================================================================
+// STAGE 2: HIGH-RATE SAMPLING -> EXTERNAL SPI SRAM STORAGE (Priority 3)
+// ============================================================================
+static void Task_SampleToExtSram(void *pvParameters) {
+  (void)pvParameters;
+  TickType_t xLastWake = xTaskGetTickCount();
+  const TickType_t xPeriod = pdMS_TO_TICKS(SAMPLE_PERIOD_MS);
+  uint32_t sample_id = 0;
+
+  for (;;) {
+    uint32_t ts_ms = millis();
+    sample_id++;
+
+    xEventGroupClearBits(xSyncGroup, ALL_DONE_BITS);
+    xEventGroupSetBits(xSyncGroup, ALL_START_BITS);
+
+    EventBits_t done = xEventGroupWaitBits(
+      xSyncGroup, ALL_DONE_BITS, pdTRUE, pdTRUE, pdMS_TO_TICKS(40)
+    );
+
+    if ((done & ALL_DONE_BITS) == ALL_DONE_BITS) {
+      SkyPulseSample_t s = {};
+      s.sample_id  = sample_id;
+      s.uptime_ms  = ts_ms;
+      s.mains_ok   = g_ch3Data.mains_ok ? 1 : 0;
+      s.batt_v     = g_ch3Data.batt_v;
+      s.batt_soc   = g_ch3Data.batt_soc;
+      s.bme_t_c    = g_ch1Data.bme_t_c;
+      s.bme_rh     = g_ch1Data.bme_rh;
+      s.tmp_lna_c  = g_ch1Data.tmp_lna_c;
+      s.tmp_sdr_c  = g_ch1Data.tmp_sdr_c;
+      s.tmp_pi_c   = g_ch1Data.tmp_pi_c;
+      s.bmi_ax     = g_ch2Data.bmi_ax;
+      s.bmi_ay     = g_ch2Data.bmi_ay;
+      s.bmi_az     = g_ch2Data.bmi_az;
+      s.bmi_gx     = g_ch2Data.bmi_gx;
+      s.bmi_gy     = g_ch2Data.bmi_gy;
+      s.bmi_gz     = g_ch2Data.bmi_gz;
+      s.lis_ax     = g_ch2Data.lis_ax;
+      s.lis_ay     = g_ch2Data.lis_ay;
+      s.lis_az     = g_ch2Data.lis_az;
+      s.ina_lna_v  = g_ch1Data.ina_lna_v;
+      s.ina_lna_ma = g_ch1Data.ina_lna_ma;
+      s.ina_pi_v   = g_ch1Data.ina_pi_v;
+      s.ina_pi_ma  = g_ch1Data.ina_pi_ma;
+      s.ina_fan_v  = g_ch1Data.ina_fan_v;
+      s.ina_fan_ma = g_ch1Data.ina_fan_ma;
+      s.mic_db_spl = g_ch3Data.mic_db_spl;
+      s.mic_dbfs   = g_ch3Data.mic_dbfs;
+
+      ext_ring_push(s);
+
+      // In Normal Mode, notify TX task immediately (no 20-row batch delay)
+      if (g_commsState == COMMS_NORMAL && xTxTaskHandle != nullptr) {
+        xTaskNotifyGive(xTxTaskHandle);
+      }
+    }
 
     g_hb_sample = millis();
-    xQueueSend(xFrameQueue, &f, pdMS_TO_TICKS(50));
     vTaskDelayUntil(&xLastWake, xPeriod);
   }
 }
 
-#define LIVE_REFRESH_MODE 0
-#define C_RST  "\033[0m"
-#define C_BOLD "\033[1m"
-#define C_RED  "\033[31m"
-#define C_GRN  "\033[32m"
-#define C_YLW  "\033[33m"
-#define C_CYN  "\033[36m"
+// ============================================================================
+// PASS-QUIET & BANDWIDTH-ADAPTIVE CSV FORMATTER / TRANSMITTER (Priority 2)
+// ============================================================================
+void trigger_pass_quiet(uint32_t duration_s) {
+  if (duration_s == 0 || duration_s > MAX_PASS_SEC) {
+    duration_s = MAX_PASS_SEC;
+  }
+  g_passDurationMs   = duration_s * 1000UL;
+  g_passStartPending = true;
+  if (xTxTaskHandle != nullptr) {
+    xTaskNotifyGive(xTxTaskHandle);
+  }
+}
 
-static void Task_TelemetryLog(void *pvParameters) {
-  (void)pvParameters;
-  SkyPulseFrame_t f;
+static void comms_enter_pass_quiet(uint32_t duration_s) {
+  Serial.printf("{\"node_id\":\"skypulse_01\",\"status\":\"PASS_QUIET\",\"wake_in_s\":%lu}\n",
+                (unsigned long)duration_s);
+  Serial.flush();
+  // Production Wi-Fi/RF shutdown:
+  // mqttClient.disconnect(); WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
+}
 
-  for (;;) {
-    if (xQueueReceive(xFrameQueue, &f, pdMS_TO_TICKS(500)) == pdTRUE) {
-      bool mic_alert = (f.mic_db_spl > 85.0f);
-      bool any_fault = f.alert_tmp || f.alert_cri || f.alert_war ||
-                       f.int_bmi_a || f.int_bmi_g || f.int_lis || mic_alert;
+static void comms_exit_pass_quiet(uint32_t stored_samples) {
+  // Production Wi-Fi/RF restore:
+  // WiFi.mode(WIFI_STA); WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.printf("\n{\"node_id\":\"skypulse_01\",\"status\":\"ONLINE\",\"stored_samples\":%lu}\n",
+                (unsigned long)stored_samples);
+}
 
-      float dt_lna = f.tmp_lna_c - f.bme_t_c;
-      float dt_sdr = f.tmp_sdr_c - f.bme_t_c;
-      float dt_pi  = f.tmp_pi_c  - f.bme_t_c;
+static void poll_rx_commands() {
+  static char cmdBuf[128];
+  static size_t cmdLen = 0;
 
-      float p_lna_mw = f.ina_lna_v * f.ina_lna_ma;
-      float p_pi_mw  = f.ina_pi_v  * f.ina_pi_ma;
-      float p_fan_mw = f.ina_fan_v * f.ina_fan_ma;
-
-      if (LIVE_REFRESH_MODE) Serial.print("\033[2J\033[H");
-
-      Serial.printf(
-        "\r\n" C_BOLD C_CYN
-        "+----------------------------------------------------------------------+\r\n"
-        "| SKYPULSE TELEMETRY | Sample #%-5lu | Uptime: %6.1f s | State: %s%-6s" C_CYN " |\r\n"
-        "+----------------------------------------------------------------------+" C_RST "\r\n",
-        (unsigned long)f.sample_id, f.uptime_ms / 1000.0f,
-        any_fault ? C_RED : C_GRN, any_fault ? "ALERT" : "NORMAL"
-      );
-
-      Serial.printf("| " C_BOLD "ENV   (BME280 @0x76)" C_RST " | Box: %5.2f C | Hum: %5.1f %%RH | Press: %6.1f hPa |\r\n",
-                    f.bme_t_c, f.bme_rh, f.bme_hpa);
-      Serial.printf("| " C_BOLD "TEMP  (TMP117 x3)   " C_RST " | LNA: %5.2f C (%+4.1f) | SDR: %5.2f C (%+4.1f) | %s%s" C_RST " |\r\n"
-                    "|                      | Pi : %5.2f C (%+4.1f) | ALERT(GPIO7): %s%-5s" C_RST "           |\r\n",
-                    f.tmp_lna_c, dt_lna, f.tmp_sdr_c, dt_sdr, f.alert_tmp ? C_RED : C_GRN, f.alert_tmp ? "HOT!" : " OK ",
-                    f.tmp_pi_c, dt_pi, f.alert_tmp ? C_RED : C_GRN, f.alert_tmp ? "LOW" : "HIGH");
-      Serial.printf("| " C_BOLD "IMU   (BMI088)      " C_RST " | Acc(g): [%+5.2f, %+5.2f, %+5.2f] | INT1: %s%d" C_RST "        |\r\n"
-                    "|                      | Gyr(d/s):[%+5.1f, %+5.1f, %+5.1f]| INT3: %s%d" C_RST "        |\r\n"
-                    "| " C_BOLD "SHOCK (LIS3DH @0x19)" C_RST " | Acc(g): [%+5.2f, %+5.2f, %+5.2f] | INT1: %s%d" C_RST "        |\r\n",
-                    f.bmi_ax, f.bmi_ay, f.bmi_az, f.int_bmi_a ? C_RED : C_GRN, f.int_bmi_a ? 1 : 0,
-                    f.bmi_gx, f.bmi_gy, f.bmi_gz, f.int_bmi_g ? C_RED : C_GRN, f.int_bmi_g ? 1 : 0,
-                    f.lis_ax, f.lis_ay, f.lis_az, f.int_lis   ? C_RED : C_GRN, f.int_lis   ? 1 : 0);
-      Serial.printf("| " C_BOLD "PWR   (INA3221@0x40)" C_RST " | Ch1 LNA: %5.2f V | %6.1f mA | %6.0f mW | %s%-4s" C_RST " |\r\n"
-                    "|                      | Ch2 Pi : %5.2f V | %6.1f mA | %6.0f mW | %s%-4s" C_RST " |\r\n"
-                    "|                      | Ch3 Fan: %5.2f V | %6.1f mA | %6.0f mW | %s%-4s" C_RST " |\r\n",
-                    f.ina_lna_v, f.ina_lna_ma, p_lna_mw, f.alert_cri ? C_RED : C_GRN, f.alert_cri ? "CRI!" : "OK",
-                    f.ina_pi_v,  f.ina_pi_ma,  p_pi_mw,  f.alert_cri ? C_RED : C_GRN, f.alert_cri ? "CRI!" : "OK",
-                    f.ina_fan_v, f.ina_fan_ma, p_fan_mw, f.alert_war ? C_YLW : C_GRN, f.alert_war ? "WAR!" : "OK");
-      Serial.printf("| " C_BOLD "AUDIO (INMP441)     " C_RST " | Level: %5.1f dB SPL | %6.1f dBFS | Status: %s%-5s" C_RST " |\r\n"
-                    "+----------------------------------------------------------------------+\r\n",
-                    f.mic_db_spl, f.mic_dbfs,
-                    mic_alert ? C_RED : (f.mic_db_spl > 70.0f ? C_YLW : C_GRN),
-                    mic_alert ? "LOUD!" : (f.mic_db_spl > 70.0f ? "WARN" : "OK"));
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\r' || c == '\n') {
+      if (cmdLen > 0) {
+        cmdBuf[cmdLen] = '\0';
+        if ((cmdBuf[0] == 'R' || cmdBuf[0] == 'r') && cmdLen == 1) {
+          g_resendLastRequested = true;
+        } else if (cmdBuf[0] == 'P' || cmdBuf[0] == 'p') {
+          uint32_t dur = DEFAULT_PASS_SEC;
+          char *colon = strchr(cmdBuf, ':');
+          if (colon != nullptr) {
+            uint32_t parsed = (uint32_t)strtoul(colon + 1, nullptr, 10);
+            if (parsed > 0) dur = parsed;
+          }
+          trigger_pass_quiet(dur);
+        } else if (strstr(cmdBuf, "PASS_START") != nullptr) {
+          uint32_t dur = DEFAULT_PASS_SEC;
+          const char *key = strstr(cmdBuf, "duration_s");
+          if (key != nullptr) {
+            const char *val = strpbrk(key + 10, "0123456789");
+            if (val != nullptr) {
+              uint32_t parsed = (uint32_t)strtoul(val, nullptr, 10);
+              if (parsed > 0) dur = parsed;
+            }
+          }
+          trigger_pass_quiet(dur);
+        }
+        cmdLen = 0;
+      }
+    } else if (cmdLen < sizeof(cmdBuf) - 1) {
+      cmdBuf[cmdLen++] = c;
     }
   }
 }
 
+static int format_sample_to_csv(const SkyPulseSample_t &s, char *dst, size_t maxLen) {
+  return snprintf(
+    dst, maxLen,
+    "%lu,%lu,%u,%.2f,%u,"
+    "%.2f,%.1f,%.2f,%.2f,%.2f,"
+    "%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,"
+    "%.2f,%.2f,%.2f,"
+    "%.2f,%.1f,%.2f,%.1f,%.2f,%.1f,"
+    "%.1f,%.1f\n",
+    (unsigned long)s.sample_id, (unsigned long)s.uptime_ms,
+    (unsigned)s.mains_ok, s.batt_v, (unsigned)s.batt_soc,
+    s.bme_t_c, s.bme_rh, s.tmp_lna_c, s.tmp_sdr_c, s.tmp_pi_c,
+    s.bmi_ax, s.bmi_ay, s.bmi_az, s.bmi_gx, s.bmi_gy, s.bmi_gz,
+    s.lis_ax, s.lis_ay, s.lis_az,
+    s.ina_lna_v, s.ina_lna_ma, s.ina_pi_v, s.ina_pi_ma, s.ina_fan_v, s.ina_fan_ma,
+    s.mic_db_spl, s.mic_dbfs
+  );
+}
+
+// Packs as many pending samples from External SPI SRAM as fit into MAX_LINK_PAYLOAD_BYTES
+static uint32_t build_bandwidth_max_csv_payload(size_t &outBytes) {
+  outBytes = 0;
+  uint32_t rowsPacked = 0;
+  SkyPulseSample_t s;
+  char rowTmp[CSV_ROW_MAX_LEN];
+
+  while (ext_ring_peek(s)) {
+    int n = format_sample_to_csv(s, rowTmp, sizeof(rowTmp));
+    if (n <= 0 || (size_t)n >= sizeof(rowTmp)) {
+      ext_ring_advance_tail();
+      continue;
+    }
+    // Stop before exceeding the link's maximum bandwidth/MTU payload budget
+    if (outBytes + (size_t)n >= MAX_LINK_PAYLOAD_BYTES) {
+      break;
+    }
+    memcpy(&s_txPayload[outBytes], rowTmp, (size_t)n);
+    outBytes += (size_t)n;
+    rowsPacked++;
+    ext_ring_advance_tail();
+  }
+  s_txPayload[outBytes] = '\0';
+  return rowsPacked;
+}
+
+static bool send_payload_to_database(const char *csvData, size_t len,
+                                     uint32_t msgId, uint32_t rows, const char *tag) {
+  if (g_commsState == COMMS_PASS_QUIET || len == 0) return false;
+
+#if SERIAL_PREVIEW_CSV
+  Serial.printf("\n[DB_TX %s] msg_id=%lu | rows=%lu | bytes=%u/%lu | backup_stored=%s\n",
+                tag, (unsigned long)msgId, (unsigned long)rows,
+                (unsigned)len, (unsigned long)MAX_LINK_PAYLOAD_BYTES,
+                g_hasBackup ? "YES" : "NO");
+  Serial.print(csvData);
+#endif
+  return true;
+}
+
+static void Task_SendToDatabase(void *pvParameters) {
+  (void)pvParameters;
+  uint32_t next_msg_id = 1;
+
+#if SERIAL_PREVIEW_CSV
+  Serial.println(
+    "sample_id,uptime_ms,mains_ok,batt_v,batt_soc,"
+    "bme_t_c,bme_rh,tmp_lna_c,tmp_sdr_c,tmp_pi_c,"
+    "bmi_ax,bmi_ay,bmi_az,bmi_gx,bmi_gy,bmi_gz,"
+    "lis_ax,lis_ay,lis_az,"
+    "ina_lna_v,ina_lna_ma,ina_pi_v,ina_pi_ma,ina_fan_v,ina_fan_ma,"
+    "mic_db_spl,mic_dbfs"
+  );
+#endif
+
+  for (;;) {
+    g_hb_tx = millis();
+    poll_rx_commands();
+
+    // 1. Transition into Pass-Quiet Mode (up to 2 hours)
+    if (g_passStartPending && g_commsState != COMMS_PASS_QUIET) {
+      g_passStartPending = false;
+      comms_enter_pass_quiet(g_passDurationMs / 1000UL);
+      g_passStartMs = millis();
+      g_commsState  = COMMS_PASS_QUIET;
+    }
+
+    // 2. Stay RF-silent during Pass-Quiet while External SPI SRAM buffers samples
+    if (g_commsState == COMMS_PASS_QUIET) {
+      if ((millis() - g_passStartMs) >= g_passDurationMs) {
+        uint32_t stored = ext_ring_count();
+        g_commsState = (stored > 0) ? COMMS_POST_PASS_DRAIN : COMMS_NORMAL;
+        comms_exit_pass_quiet(stored);
+      } else {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        continue;
+      }
+    }
+
+    // 3. Resend last message backup if link drop was signaled ('R')
+    if (g_resendLastRequested && g_hasBackup) {
+      g_resendLastRequested = false;
+      send_payload_to_database(s_backupPayload, s_backupLen,
+                               s_backupMsgId, s_backupRowCount, "BACKUP_RESEND");
+    }
+
+    // 4. Post-Pass Drain: send entire pass in 1 shot if bandwidth allows,
+    //    or split into maximum-bandwidth chunks until SPI SRAM is drained
+    if (g_commsState == COMMS_POST_PASS_DRAIN) {
+      uint32_t remainingBefore = ext_ring_count();
+      if (remainingBefore > 0) {
+        size_t payloadBytes = 0;
+        uint32_t rowsSent = build_bandwidth_max_csv_payload(payloadBytes);
+        uint32_t remainingAfter = ext_ring_count();
+
+        if (rowsSent > 0) {
+          uint32_t id = next_msg_id++;
+          const char *tag = (remainingAfter == 0 && id > 0) ? "PASS_DRAIN_FULL_OR_FINAL"
+                                                            : "PASS_DRAIN_MAX_BW_CHUNK";
+          if (send_payload_to_database(s_txPayload, payloadBytes, id, rowsSent, tag)) {
+            memcpy(s_backupPayload, s_txPayload, payloadBytes + 1);
+            s_backupLen      = payloadBytes;
+            s_backupMsgId    = id;
+            s_backupRowCount = rowsSent;
+            g_hasBackup      = true;
+          }
+        }
+        vTaskDelay(pdMS_TO_TICKS(20)); // Minimal pacing to maximize throughput
+        continue;
+      } else {
+        g_commsState = COMMS_NORMAL;
+      }
+    }
+
+    // 5. Normal Mode: immediately send all newly sampled data (no 20-row wait)
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+    if (g_commsState == COMMS_NORMAL && ext_ring_count() > 0) {
+      size_t payloadBytes = 0;
+      uint32_t rowsSent = build_bandwidth_max_csv_payload(payloadBytes);
+      if (rowsSent > 0) {
+        uint32_t id = next_msg_id++;
+        if (send_payload_to_database(s_txPayload, payloadBytes, id, rowsSent, "LIVE_STREAM")) {
+          memcpy(s_backupPayload, s_txPayload, payloadBytes + 1);
+          s_backupLen      = payloadBytes;
+          s_backupMsgId    = id;
+          s_backupRowCount = rowsSent;
+          g_hasBackup      = true;
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// WATCHDOG SUPERVISOR TASK (Priority 5, Core 0 — Self-Monitoring)
+// ============================================================================
 static void Task_Watchdog(void *pvParameters) {
   (void)pvParameters;
+  const TickType_t xCheckPeriod = pdMS_TO_TICKS(2000);
+
   for (;;) {
-    if ((millis() - g_hb_sample) > 4000) {
-      Serial.println("{\"event\":\"RTOS_WATCHDOG_FAULT\",\"source\":\"Task_SampleSensors\"}");
+    uint32_t now = millis();
+    bool sample_stalled = (now - g_hb_sample) > WDT_STALL_TIMEOUT_MS;
+    bool tx_stalled     = (now - g_hb_tx)     > WDT_STALL_TIMEOUT_MS;
+
+    if (sample_stalled || tx_stalled) {
+      Serial.printf(
+        "{\"event\":\"RTOS_WATCHDOG_FAULT\",\"sample_stall\":%s,\"tx_stall\":%s,\"uptime_ms\":%lu}\n",
+        sample_stalled ? "true" : "false",
+        tx_stalled ? "true" : "false",
+        (unsigned long)now
+      );
     }
-    vTaskDelay(pdMS_TO_TICKS(2000));
+    vTaskDelay(xCheckPeriod);
   }
 }
 
 void setup() {
   Serial.begin(115200);
   analogReadResolution(12);
-  pinMode(PIN_TMP_ALERT, INPUT_PULLUP);
-  pinMode(PIN_INA_CRI,   INPUT_PULLUP);
-  pinMode(PIN_INA_WAR,   INPUT_PULLUP);
-  pinMode(PIN_BMI_INT1,  INPUT);
-  pinMode(PIN_BMI_INT3,  INPUT);
-  pinMode(PIN_LIS_INT1,  INPUT);
-  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, 400000);
+  pinMode(PIN_MAINS_OK, INPUT);
+
+  // Init Hardware SPI for External 16 MB SPI SRAM
+  pinMode(PIN_SRAM_CS, OUTPUT);
+  digitalWrite(PIN_SRAM_CS, HIGH);
+  s_sramSpi.begin(PIN_SRAM_SCK, PIN_SRAM_MISO, PIN_SRAM_MOSI, PIN_SRAM_CS);
+
+  // Init Dual Independent I2C Buses
+  Wire.begin(PIN_I2C0_SDA, PIN_I2C0_SCL, 400000);
   Wire.setTimeOut(50);
+
+  Wire1.begin(PIN_I2C1_SDA, PIN_I2C1_SCL, 400000);
+  Wire1.setTimeOut(50);
+
   delay(150);
-  init_and_verify_sensors();
+  init_all_channels();
 
-  xI2cMutex   = xSemaphoreCreateMutex();
-  xFrameQueue = xQueueCreate(8, sizeof(SkyPulseFrame_t));
-  g_hb_sample = millis();
+  xSyncGroup = xEventGroupCreate();
+  xSramMutex = xSemaphoreCreateMutex();
 
-  xTaskCreatePinnedToCore(Task_SampleSensors, "SampleSensors", 4096, nullptr, 3, nullptr, 1);
-  xTaskCreatePinnedToCore(Task_TelemetryLog,  "TelemetryLog",  4096, nullptr, 2, nullptr, 1);
-  xTaskCreatePinnedToCore(Task_Watchdog,      "Watchdog",      2048, nullptr, 4, nullptr, 0);
+  uint32_t now = millis();
+  g_hb_sample = now;
+  g_hb_tx     = now;
+
+  xTaskCreatePinnedToCore(Task_Watchdog,        "Watchdog",    2048, nullptr, 5, nullptr, 0);
+  xTaskCreatePinnedToCore(Task_Ch1_I2C0,        "Ch1_I2C0",    3072, nullptr, 4, nullptr, 1);
+  xTaskCreatePinnedToCore(Task_Ch2_I2C1,        "Ch2_I2C1",    3072, nullptr, 4, nullptr, 0);
+  xTaskCreatePinnedToCore(Task_Ch3_AudioPwr,    "Ch3_AudPwr",  2048, nullptr, 4, nullptr, 1);
+  xTaskCreatePinnedToCore(Task_SampleToExtSram, "SampleSram",  4096, nullptr, 3, nullptr, 1);
+  xTaskCreatePinnedToCore(Task_SendToDatabase,  "SendDb",      4096, nullptr, 2, &xTxTaskHandle, 0);
 }
 
 void loop() {
